@@ -72,6 +72,8 @@ struct Book {
     phase: Phase,
     finished: Option<std::time::SystemTime>,
     url: String,
+    cookie: Option<String>,
+    referer: Option<String>,
     name: Option<String>,
     /// The finished file's path, chosen once the name is known.
     target: Option<PathBuf>,
@@ -111,7 +113,7 @@ impl Shared {
         Shared {
             global: Default::default(),
             limit: crate::Limit::new(0),
-            book: Mutex::new(Book::new(req.url.clone())),
+            book: Mutex::new(Book::new(req.url.clone(), req.cookie.clone(), req.referer.clone())),
             req,
             changed: Condvar::new(),
             pause: AtomicBool::new(false),
@@ -211,6 +213,45 @@ impl Download {
 
     pub fn url(&self) -> String {
         self.shared.book.lock().unwrap().url.clone()
+    }
+
+    /// Replaces the download URL (e.g. for expired links) while keeping saved `.hdpart` progress.
+    /// Clears `cookie`/`referer` on cross-origin changes or HTTPS->HTTP downgrades.
+    /// Only allowed while paused or failed.
+    pub fn replace_url(&self, new_url: String) -> bool {
+        let mut b = self.shared.book.lock().unwrap();
+        if !matches!(b.phase, Phase::Paused | Phase::Failed(_)) {
+            return false;
+        }
+        let old_origin = url_origin(&b.url);
+        let new_origin = url_origin(&new_url);
+        let same_origin = new_origin.is_some() && new_origin == old_origin;
+        let ref_downgrade = b
+            .referer
+            .as_deref()
+            .is_some_and(|r| r.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+            && new_origin.as_ref().is_some_and(|(s, _, _)| s == "http");
+        if !same_origin {
+            b.cookie = None;
+            b.referer = None;
+        } else if ref_downgrade {
+            b.referer = None;
+        }
+        b.url = new_url.clone();
+        b.last_error = None;
+        b.fruitless = 0;
+        let target_opt = b.target.clone();
+        drop(b);
+        if let Some(target) = target_opt {
+            let dest = state_of(&target);
+            if let Ok(bytes) = std::fs::read(&dest)
+                && let Ok(mut saved) = serde_json::from_slice::<Saved>(&bytes)
+            {
+                saved.url = new_url;
+                let _ = write_state(&target, &saved);
+            }
+        }
+        true
     }
 
     pub fn verified_sha256(&self) -> Option<&str> {
@@ -317,11 +358,13 @@ impl Download {
 }
 
 impl Book {
-    fn new(url: String) -> Book {
+    fn new(url: String, cookie: Option<String>, referer: Option<String>) -> Book {
         Book {
             phase: Phase::Starting,
             finished: None,
             url,
+            cookie,
+            referer,
             name: None,
             target: None,
             total: None,
@@ -404,11 +447,41 @@ fn write_at(f: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
     f.write_all_at(buf, at)
 }
 
+/// Normalized `(scheme, host, port)` origin tuple for URL comparisons.
+fn url_origin(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let auth = rest.split(['/', '?', '#']).next()?;
+    let hostport = auth.rsplit('@').next().unwrap_or(auth);
+    let (host, port) = if let Some(after) = hostport.strip_prefix('[') {
+        let (h, tail) = after.split_once(']')?;
+        let p = tail.strip_prefix(':').and_then(|s| s.parse().ok()).unwrap_or(default_port);
+        (format!("[{}]", h.to_ascii_lowercase()), p)
+    } else if let Some((h, p)) = hostport.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (hostport.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() { None } else { Some((scheme, host, port)) }
+}
+
+/// Request built from `shared.req` with the current URL, cookie, and referer from `Book`.
+fn effective_req(shared: &Shared) -> Request {
+    let b = shared.book.lock().unwrap();
+    Request { url: b.url.clone(), cookie: b.cookie.clone(), referer: b.referer.clone(), ..shared.req.clone() }
+}
+
 /// The request as sent to `url`: the site's cookies go only to the site they belong to (the browser's final address, tried when
 /// the link is refused, may be another one).
 fn for_url(req: &Request, url: &str) -> Request {
-    let host = |u: &str| u.split_once("://").map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase()).unwrap_or_default();
-    let same = host(url) == host(&req.url);
+    let same = url_origin(url).is_some() && url_origin(url) == url_origin(&req.url);
     Request { url: url.to_string(), cookie: if same { req.cookie.clone() } else { None }, ..req.clone() }
 }
 
@@ -491,8 +564,9 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
     };
     let mut retried_403 = false;
     loop {
-        let url = shared.book.lock().unwrap().url.clone();
-        let Some(looked) = probe_or_stop(shared, agent, for_url(req, &url)) else { return Err(stop_early(shared)) };
+        let eff = effective_req(shared);
+        let url = eff.url.clone();
+        let Some(looked) = probe_or_stop(shared, agent, for_url(&eff, &url)) else { return Err(stop_early(shared)) };
         match looked {
             Ok(p) => return Ok(p),
             // refused: once more from the address the browser's own download had reached (a link only a browser may follow, or
@@ -812,7 +886,11 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
         Ok(()) => {
             let _ = std::fs::remove_file(state_of(target));
             // marked as coming from the internet, as browsers mark their downloads (Defender and SmartScreen look at it)
-            crate::check::mark_of_the_web(&to, &shared.req.url, shared.req.referer.as_deref());
+            let (motw_url, motw_ref) = {
+                let b = shared.book.lock().unwrap();
+                (b.url.clone(), b.referer.clone())
+            };
+            crate::check::mark_of_the_web(&to, &motw_url, motw_ref.as_deref());
             let mut b = shared.book.lock().unwrap();
             b.name = to.file_name().map(|n| n.to_string_lossy().into_owned());
             b.target = Some(to.clone());
@@ -890,7 +968,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
             None
         } else {
             initial = None;
-            match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
+            match net::fetch(agent, &url, &for_url(&effective_req(shared), &url), from, to, validator.as_deref()) {
                 Ok(r) => Some(r),
                 Err(f) => {
                     // When a server throttles or limits concurrent connections (403/429), shed extra workers
@@ -1251,5 +1329,41 @@ mod gdrive_tests {
         assert!(matches!(err, Phase::Failed(ref msg) if msg.contains("404")), "{err:?}");
         drop(handle);
         assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
+    }
+
+    #[test]
+    fn replace_url_keeps_target_and_strips_cross_origin_cookie() {
+        let d = Download::paused(Request {
+            url: "https://old.example.com/a.zip".into(),
+            dir: std::env::temp_dir(),
+            cookie: Some("sid=secret".into()),
+            referer: Some("https://old.example.com/page".into()),
+            ..Default::default()
+        });
+        assert!(d.replace_url("https://new.cdn.example.net/fresh.zip".into()));
+        assert_eq!(d.url(), "https://new.cdn.example.net/fresh.zip");
+        let b = d.shared.book.lock().unwrap();
+        assert_eq!(b.cookie, None);
+        assert_eq!(b.referer, None);
+    }
+
+    #[test]
+    fn replace_url_preserves_same_origin_cookie_and_refuses_while_running() {
+        let d = Download::paused(Request {
+            url: "https://cdn.example.com/old.zip".into(),
+            dir: std::env::temp_dir(),
+            cookie: Some("sid=ok".into()),
+            referer: Some("https://cdn.example.com/page".into()),
+            ..Default::default()
+        });
+        assert!(d.replace_url("https://cdn.example.com/new.zip".into()));
+        {
+            let mut b = d.shared.book.lock().unwrap();
+            assert_eq!(b.cookie.as_deref(), Some("sid=ok"));
+            assert_eq!(b.referer.as_deref(), Some("https://cdn.example.com/page"));
+            b.phase = Phase::Running;
+        }
+        assert!(!d.replace_url("https://cdn.example.com/third.zip".into()));
+        assert_eq!(d.url(), "https://cdn.example.com/new.zip");
     }
 }
