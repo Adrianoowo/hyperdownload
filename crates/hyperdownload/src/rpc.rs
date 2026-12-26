@@ -418,37 +418,13 @@ async fn call_method(hub: &Arc<Hub>, method: &str, params: &[Value]) -> Result<V
             let files: Vec<usize> =
                 params.get(1).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().and_then(|s| s.parse::<usize>().ok()).or(v.as_u64().map(|n| n as usize))).filter(|n| *n > 0).map(|n| n - 1).collect()).unwrap_or_default();
             let preview = method == "hd.acceptPreview";
-            let later = preview && params.get(1).is_some_and(Value::is_null);
             let options = preview.then(|| {
                 let opts = params.get(2).unwrap_or(&empty);
                 let ask = opts.get("hd-ask-files").map_or_else(|| hub.torrent.settings().ask_files, |_| flag(opts, "hd-ask-files"));
                 AddOptions { ask, preview: false, use_suggested: !ask, ..destination(hub, opts) }
             });
-            if !later && !files.is_empty() {
-                let need: u64 = hub
-                    .torrent
-                    .pending()
-                    .into_iter()
-                    .find(|p| p.key == key)
-                    .and_then(|p| p.choice)
-                    .map(|c| c.files.iter().filter(|f| files.contains(&f.idx)).map(|f| f.len).sum())
-                    .unwrap_or(0);
-                let target_dir = options
-                    .as_ref()
-                    .and_then(|o| o.dir.clone())
-                    .unwrap_or_else(|| hub.options.folder(&hub.downloads));
-                if need > 0 {
-                    let check_dir = target_dir.clone();
-                    let free = tokio::task::spawn_blocking(move || {
-                        let existing = check_dir.ancestors().find(|p| p.is_dir()).unwrap_or(&check_dir);
-                        hd_torrent::engine::Engine::disk_for(existing)["free"].as_u64()
-                    })
-                    .await
-                    .unwrap_or(None);
-                    check_torrent_space(&target_dir, need, free).map_err(bad)?;
-                }
-            }
             let owner = params.get(2).and_then(Value::as_str).unwrap_or_default();
+            let later = preview && params.get(1).is_some_and(Value::is_null);
             let rate = crate::options::job_rate(params.get(2).unwrap_or(&empty)).map_err(bad)?;
             hub.torrent.accept(key, (!later).then_some(files), options, owner).map_err(|e| bad(e.to_string()))?;
             if preview {
@@ -466,18 +442,6 @@ async fn call_method(hub: &Arc<Hub>, method: &str, params: &[Value]) -> Result<V
         }
         _ => Err((1, format!("No such method: {method}"))),
     }
-}
-
-/// Checks whether `free` bytes cover `need` bytes for the selected torrent files.
-/// Unknown free space (`None`) never blocks adding the torrent.
-fn check_torrent_space(dir: &std::path::Path, need: u64, free: Option<u64>) -> Result<(), String> {
-    if need > 0
-        && let Some(avail) = free
-        && need > avail
-    {
-        return Err(format!("not enough disk space on {} (need {need} bytes, {avail} available)", dir.display()));
-    }
-    Ok(())
 }
 
 /// The info hash of the torrent a GID names (also once an addition has become one); `None` for anything else.
@@ -1086,16 +1050,6 @@ mod state_tests {
         assert!(!add_options(&json!({"pause":"false"})).paused);
         assert!(!add_options(&json!({})).paused);
         assert!(METHODS.contains(&"hd.claimChoice"));
-    }
-
-    #[test]
-    fn torrent_space_check_rejects_shortfall_and_allows_unknown() {
-        let dir = std::path::Path::new(r"C:\Downloads");
-        assert!(super::check_torrent_space(dir, 1000, None).is_ok());
-        assert!(super::check_torrent_space(dir, 1000, Some(1000)).is_ok());
-        assert!(super::check_torrent_space(dir, 0, Some(0)).is_ok());
-        let err = super::check_torrent_space(dir, 2048, Some(1024)).unwrap_err();
-        assert!(err.contains("not enough disk space") && err.contains("2048") && err.contains("1024"), "{err}");
     }
 
     #[test]
