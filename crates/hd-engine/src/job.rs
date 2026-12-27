@@ -1171,6 +1171,16 @@ mod gdrive_tests {
     use std::net::TcpListener;
 
     #[test]
+    fn free_space_check_accounts_for_existing_partial_file() {
+        let dir = Path::new(r"C:\Downloads");
+        assert!(check_free_space(dir, 1000, 0, None).is_ok());
+        assert!(check_free_space(dir, 1000, 0, Some(1000)).is_ok());
+        assert!(check_free_space(dir, 1000, 600, Some(400)).is_ok());
+        let err = check_free_space(dir, 2 << 20, 512 << 10, Some(1 << 20)).unwrap_err();
+        assert!(err.contains("not enough disk space") && err.contains("1.5 MB") && err.contains("1.0 MB"), "{err}");
+    }
+
+    #[test]
     fn rewrites_file_d_share_links() {
         let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
         assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view?usp=sharing").as_deref(), Some(want));
@@ -1307,15 +1317,5 @@ mod gdrive_tests {
         assert!(matches!(err, Phase::Failed(ref msg) if msg.contains("404")), "{err:?}");
         drop(handle);
         assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
-    }
-
-    #[test]
-    fn free_space_check_accounts_for_existing_partial_file() {
-        let dir = Path::new(r"C:\Downloads");
-        assert!(check_free_space(dir, 1000, 0, None).is_ok());
-        assert!(check_free_space(dir, 1000, 0, Some(1000)).is_ok());
-        assert!(check_free_space(dir, 1000, 600, Some(400)).is_ok());
-        let err = check_free_space(dir, 2 << 20, 512 << 10, Some(1 << 20)).unwrap_err();
-        assert!(err.contains("not enough disk space") && err.contains("1.5 MB") && err.contains("1.0 MB"), "{err}");
     }
 }
