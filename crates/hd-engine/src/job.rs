@@ -920,8 +920,9 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
             let _ = std::fs::remove_file(state_of(target));
             // marked as coming from the internet, as browsers mark their downloads (Defender and SmartScreen look at it)
             let (motw_url, motw_ref) = {
+                // (the link that was given, not where it led: that address may carry a token)
                 let b = shared.book.lock().unwrap();
-                (b.url.clone(), b.referer.clone())
+                (b.cookie_url.clone(), b.referer.clone())
             };
             crate::check::mark_of_the_web(&to, &motw_url, motw_ref.as_deref());
             let mut b = shared.book.lock().unwrap();
