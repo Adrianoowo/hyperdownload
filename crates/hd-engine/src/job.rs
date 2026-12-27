@@ -74,6 +74,8 @@ struct Book {
     url: String,
     /// The URL the current cookie belongs to (kept separate from redirected/fallback `url`).
     cookie_url: String,
+    /// The address was replaced by the user and has not yet proved to give the same file (see [`Download::replace_url`]).
+    replaced: bool,
     cookie: Option<String>,
     referer: Option<String>,
     name: Option<String>,
@@ -202,6 +204,7 @@ impl Download {
             b.total = saved.total;
             b.ranges = true;
             b.validator = saved.validator.clone();
+            b.replaced = saved.replaced;
             b.busy = vec![false; saved.pieces.len()];
             b.pieces = saved.pieces;
         }
@@ -240,6 +243,7 @@ impl Download {
         }
         b.url = new_url.clone();
         b.cookie_url = new_url.clone();
+        b.replaced = true;
         b.last_error = None;
         b.fruitless = 0;
         let target_opt = b.target.clone();
@@ -250,6 +254,7 @@ impl Download {
                 && let Ok(mut saved) = serde_json::from_slice::<Saved>(&bytes)
             {
                 saved.url = new_url;
+                saved.replaced = true;
                 let _ = write_state(&target, &saved);
             }
         }
@@ -365,6 +370,7 @@ impl Book {
             phase: Phase::Starting,
             finished: None,
             cookie_url: url.clone(),
+            replaced: false,
             url,
             cookie,
             referer,
@@ -396,6 +402,7 @@ impl Book {
             total: self.total,
             pieces: self.pieces.clone(),
             validator: self.validator.clone(),
+            replaced: self.replaced,
         })
     }
 }
@@ -677,6 +684,11 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         (_, Some(n)) => names::safe(n),
         _ => names::safe(probe.name.as_deref().unwrap_or("download")),
     };
+    // A link the user put in the place of an expired one, for another file or for a page that asks to sign in: what was fetched stays,
+    // for a better link. (A file that changed behind its own link starts again.)
+    if !same && saved.as_ref().is_some_and(|s| s.replaced) {
+        return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
+    }
     let target = if same { req.dir.join(&name) } else { names::free_path(&req.dir, &name, |p| p.exists() || part_of(p).exists()) };
     let file = match OpenOptions::new().create(true).write(true).truncate(!same).open(part_of(&target)) {
         Ok(f) => Arc::new(f),
@@ -696,6 +708,7 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         b.url = probe.url.clone();
         b.name = target.file_name().map(|n| n.to_string_lossy().into_owned());
         b.target = Some(target.clone());
+        b.replaced = false;
         b.total = probe.total;
         b.ranges = probe.ranges;
         b.validator = probe.validator.clone();
