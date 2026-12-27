@@ -658,6 +658,7 @@ fn torrent_status(hub: &Hub, t: &TorrentView, map: bool) -> Value {
     let limits = hub.seeding.limits(&t.info_hash);
     let have = if map { hub.torrent.have_pieces(t.id) } else { None };
     let mut row = torrent_row(t, seeding, limits, have.as_deref());
+    row["uploadLength"] = json!(hub.seeding.uploaded(&t.info_hash, t.uploaded).to_string());
     row["hdDownloadLimit"] = json!(hub.limit(TORRENT | t.id as u64));
     row
 }
