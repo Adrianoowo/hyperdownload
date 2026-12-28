@@ -835,6 +835,12 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     if !same_file && saved.as_ref().is_some_and(|s| s.replaced) {
         return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
     }
+    // (deleted while the download was paused: it failed with "cannot find the path")
+    if !req.dir.is_dir()
+        && let Err(e) = std::fs::create_dir_all(&req.dir)
+    {
+        return Phase::Failed(format!("{}: {e}", req.dir.display()));
+    }
     // (it starts again, under its own name: what is left of it is no use)
     if same_file && !same {
         remove_part(&req.dir.join(&name));

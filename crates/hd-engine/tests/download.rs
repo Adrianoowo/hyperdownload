@@ -372,6 +372,18 @@ fn a_pause_keeps_what_came_and_a_restart_goes_on_from_it() {
 }
 
 #[test]
+fn a_folder_deleted_while_paused_is_made_again() {
+    let s = serve(4 * MB, steady());
+    let dir = folder("folder-gone").join("in").join("here");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = paused_part_way(&s, &dir, "d.bin", MB);
+    std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    d.resume();
+    assert_eq!(done_path(&d), dir.join("d.bin"));
+    assert!(std::fs::read(dir.join("d.bin")).unwrap() == *s.body);
+}
+
+#[test]
 fn a_file_changed_on_the_server_meanwhile_starts_again() {
     let s = serve(6 * MB, Rules { ranges: true, etag: Mutex::new(Some("\"v1\"".into())), rate: 4 * MB as u64, ..Default::default() });
     let dir = folder("changed");
