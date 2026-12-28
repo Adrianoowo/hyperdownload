@@ -461,7 +461,7 @@ fn write_state(target: &Path, saved: &Saved) {
         let mut tmp = state_of(target).into_os_string();
         tmp.push(".tmp");
         // (on the disk before it takes the old one's place: after a power cut the new name could stand for an empty file)
-        if File::create(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all())).is_ok() {
+        if File::create(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|()| flushed(f.sync_all()))).is_ok() {
             let _ = std::fs::rename(&tmp, state_of(target));
         }
     }
@@ -479,6 +479,19 @@ fn write_at(f: &File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+/// What a flush said, without the refusal of a drive that has no such command (some cloud and network drives): the bytes are written
+/// there as far as anyone can tell, and a download to it must not fail for that.
+fn flushed(r: std::io::Result<()>) -> std::io::Result<()> {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED
+    let no_such_command = |e: &std::io::Error| {
+        e.kind() == std::io::ErrorKind::Unsupported || cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50 | 120))
+    };
+    match r {
+        Err(e) if no_such_command(&e) => Ok(()),
+        other => other,
+    }
 }
 
 /// Has NTFS keep the parts not written yet as holes, as librqbit does for a torrent's files. A file system without sparse files
@@ -1035,7 +1048,7 @@ fn rest(shared: &Shared, tries: u32) -> bool {
 /// The finished file gets its name (a free one, if the name was taken meanwhile); the state beside it goes.
 fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
     // (a disk that could not take the last bytes says so here: the file is not whole then)
-    let synced = file.sync_all();
+    let synced = flushed(file.sync_all());
     drop(file);
     let cancelled = || shared.cancel.load(Ordering::SeqCst);
     if cancelled() {
@@ -1275,7 +1288,7 @@ impl Keeper {
     fn keep(&mut self, file: &Arc<File>, target: &Path, saved: Saved) {
         let (open, file, target) = (self.open.clone(), file.clone(), target.to_path_buf());
         self.busy = Some(thread::spawn(move || {
-            if file.sync_data().is_err() {
+            if flushed(file.sync_data()).is_err() {
                 return;
             }
             // (the file is let go before the lock: the leader may rename it right after)
@@ -1770,6 +1783,19 @@ mod gdrive_tests {
         assert!(h2.len() >= 2, "expected probe + worker requests on host 2, got {}", h2.len());
         for (path, cookie) in h2.iter() {
             assert_eq!(cookie, &None, "host 2 request {path} unexpectedly carried cookie {cookie:?}");
+        }
+    }
+
+    #[test]
+    fn a_drive_without_a_flush_is_no_error_and_a_full_disk_is() {
+        assert!(flushed(Ok(())).is_ok());
+        assert!(flushed(Err(std::io::ErrorKind::Unsupported.into())).is_ok());
+        assert!(flushed(Err(std::io::ErrorKind::StorageFull.into())).is_err());
+        #[cfg(windows)]
+        {
+            assert!(flushed(Err(std::io::Error::from_raw_os_error(1))).is_ok());
+            // (a device that failed)
+            assert!(flushed(Err(std::io::Error::from_raw_os_error(1117))).is_err());
         }
     }
 
