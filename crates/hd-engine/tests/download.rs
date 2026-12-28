@@ -646,6 +646,16 @@ fn a_refused_link_is_tried_once_from_where_the_browser_got_to() {
     assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("403")));
 }
 
+/// It was asked again and again, for more than twenty seconds, as if the network were away.
+#[test]
+fn a_link_that_only_leads_in_a_circle_is_an_error_at_once() {
+    let (at, _) = scripted(|_, _| plain("302 Found", "Location: /round\r\n", b""));
+    let started = Instant::now();
+    let d = Download::start(Request { url: format!("{at}/round"), dir: folder("circle"), ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("too many redirects")), "{:?}", d.phase());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
 #[test]
 fn a_server_that_refuses_extra_connections_finishes_on_the_first_stream() {
     let s = serve(
