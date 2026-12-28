@@ -533,6 +533,20 @@ fn a_known_checksum_is_checked_and_the_file_is_marked_as_from_the_internet() {
     }
 }
 
+/// The check of a big file takes a while: a cancel in the middle of it was not looked at, and the file was finished all the same.
+#[test]
+fn a_cancel_while_the_file_is_checked_is_obeyed() {
+    let s = serve(96 * MB, Rules { ranges: true, ..Default::default() });
+    let dir = folder("cancel-check");
+    let d = Download::start(Request { url: url(&s, "big.bin"), dir: dir.clone(), sha256: Some("00".repeat(32)), ..Default::default() });
+    while d.status().done < 96 * MB as u64 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    d.cancel();
+    assert_eq!(d.wait().phase, Phase::Cancelled);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is left");
+}
+
 #[test]
 fn a_refused_link_is_tried_once_from_where_the_browser_got_to() {
     let refusing = serve(10, Rules { status: Some(403), ..Default::default() });
