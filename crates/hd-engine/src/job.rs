@@ -835,6 +835,11 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     if !same_file && saved.as_ref().is_some_and(|s| s.replaced) {
         return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
     }
+    // An answer without ranges where there were some, and of another size: most often a page that asks to sign in. It was saved beside
+    // the unfinished file ("f (2).bin") and the download said it was complete.
+    if saved.as_ref().is_some_and(|s| !probe.ranges && s.total != probe.total) {
+        return Phase::Failed("the server sent something else than the file that was started (it may ask to sign in); what was downloaded is kept".into());
+    }
     // (deleted while the download was paused: it failed with "cannot find the path")
     if !req.dir.is_dir()
         && let Err(e) = std::fs::create_dir_all(&req.dir)
