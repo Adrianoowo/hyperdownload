@@ -201,6 +201,9 @@ impl Download {
         {
             let mut b = d.shared.book.lock().unwrap();
             b.phase = Phase::Paused;
+            if let Some(link) = saved.link {
+                b.cookie_url = link;
+            }
             b.name = Some(saved.name.clone());
             b.target = Some(d.shared.req.dir.join(&saved.name));
             b.total = saved.total;
@@ -256,6 +259,7 @@ impl Download {
                 && let Ok(mut saved) = serde_json::from_slice::<Saved>(&bytes)
             {
                 saved.url = new_url;
+                saved.link = None;
                 saved.replaced = true;
                 let _ = write_state(&target, &saved);
             }
@@ -427,6 +431,7 @@ impl Book {
     fn saved(&self) -> Option<Saved> {
         (self.ranges && self.total.is_some() && !self.pieces.is_empty()).then(|| Saved {
             url: self.url.clone(),
+            link: Some(self.cookie_url.clone()).filter(|l| *l != self.url),
             name: self.name.clone().unwrap_or_default(),
             total: self.total,
             pieces: self.pieces.clone(),
