@@ -98,6 +98,8 @@ struct Book {
     /// When bytes last came on any connection (or the run began), and whether a worker found that asking again will not help.
     progress_at: Instant,
     gave_up: bool,
+    /// ... because the server refused.
+    refused: bool,
     /// The last try brought nothing, and no connection got anything since.
     trying_again: bool,
     /// Resume was asked for while a pause was still stopping the connections: the download goes on once they have stopped.
@@ -394,10 +396,22 @@ impl Download {
     fn spawn_leader(&self, saved: Option<Saved>) {
         let shared = self.shared.clone();
         thread::spawn(move || {
+            let mut had = saved.as_ref().map_or(0, Saved::done);
             let mut end = lead(&shared, saved);
             let mut b = shared.book.lock().unwrap();
-            while end == Phase::Paused && std::mem::take(&mut b.resume_wanted) {
-                shared.pause.store(false, Ordering::SeqCst);
+            loop {
+                // The address a link led to can expire while the file comes: the link is asked for a new one. Only when something
+                // came since the last time, so that a server that always refuses is not asked without end.
+                let refused = std::mem::take(&mut b.refused) && matches!(end, Phase::Failed(_)) && b.cookie_url != b.url && b.done() > had;
+                if refused {
+                    b.url = b.cookie_url.clone();
+                    b.replaced = true;
+                } else if end == Phase::Paused && std::mem::take(&mut b.resume_wanted) {
+                    shared.pause.store(false, Ordering::SeqCst);
+                } else {
+                    break;
+                }
+                had = b.done();
                 b.phase = Phase::Starting;
                 b.workers = 0;
                 let saved = b.saved();
@@ -437,6 +451,7 @@ impl Book {
             last_error: None,
             progress_at: Instant::now(),
             gave_up: false,
+            refused: false,
             trying_again: false,
             resume_wanted: false,
             speed: 0,
@@ -749,13 +764,25 @@ fn tries_fallback(tries: u32, has_fallback: bool) -> bool {
     has_fallback && tries >= 2
 }
 
+/// Asks `url` from now on. It has to give the same file: nothing that was fetched is thrown away for another one.
+fn turn_to(shared: &Shared, url: String) {
+    let mut b = shared.book.lock().unwrap();
+    b.url = url;
+    b.replaced = true;
+}
+
 fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl Fn(&str) -> Option<String>) -> Result<net::Probe, Phase> {
     let req = &shared.req;
-    let mut fallback = {
+    // What is asked when the address refuses: the link that was given, when it led there (a site makes a new address for it each
+    // time, and the old one expires), then where the browser had got to.
+    let mut others: std::collections::VecDeque<String> = {
         let mut b = shared.book.lock().unwrap();
+        let given = (b.cookie_url != b.url).then(|| rewrite(&b.cookie_url).unwrap_or_else(|| b.cookie_url.clone()));
         let (first, fb) = prepare_probe(&b.url, req.fallback_url.as_deref(), rewrite);
         b.url = first;
-        fb
+        let given = given.filter(|g| *g != b.url);
+        let fb = fb.filter(|f| Some(f) != given.as_ref());
+        given.into_iter().chain(fb).collect()
     };
     let mut retried_403 = false;
     let mut tries = 0;
@@ -765,11 +792,10 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
         let Some(looked) = probe_or_stop(shared, agent, for_url(&eff, &url)) else { return Err(stop_early(shared)) };
         match looked {
             Ok(p) => return Ok(p),
-            // refused: once more from the address the browser's own download had reached (a link only a browser may follow, or
+            // refused: once more from the link itself, or from the address the browser's own download had reached (a link only a browser may follow, or
             // one it has used up), or from the pasted URL when the rewritten one was refused, without the cookies when that is another site
-            Err(Fail::Refused(_) | Fail::Useless(_)) if fallback.is_some() => {
-                let to = fallback.take().unwrap_or_default();
-                shared.book.lock().unwrap().url = to;
+            Err(Fail::Refused(_) | Fail::Useless(_)) if !others.is_empty() => {
+                turn_to(shared, others.pop_front().unwrap_or_default());
                 continue;
             }
             // A server that limits concurrent/rapid requests (e.g. Dropbox) may return 403 right after the browser's own
@@ -787,9 +813,8 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
                 // An address that fails before it answers at all, twice in a row (a redirect without a Location header, a link tied to
                 // the browser's session): the address the browser's own download had reached is tried instead, once. Only a refusal
                 // did that, so such a link was asked six times and failed without the other address ever being tried (issue 21).
-                if tries_fallback(tries, fallback.is_some()) {
-                    let to = fallback.take().unwrap_or_default();
-                    shared.book.lock().unwrap().url = to;
+                if tries_fallback(tries, !others.is_empty()) {
+                    turn_to(shared, others.pop_front().unwrap_or_default());
                     tries = 0;
                     continue;
                 }
@@ -870,7 +895,8 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     };
     // A link the user put in the place of an expired one, for another file or for a page that asks to sign in: what was fetched stays,
     // for a better link. (A file that changed behind its own link starts again.)
-    if !same_file && saved.as_ref().is_some_and(|s| s.replaced) {
+    // (the same when it was the download itself that turned to another address)
+    if !same_file && saved.as_ref().is_some_and(|s| s.replaced || shared.book.lock().unwrap().replaced) {
         return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
     }
     // An answer without ranges where there were some, and of another size: most often a page that asks to sign in. It was saved beside
@@ -933,6 +959,7 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         b.streamed = 0;
         b.progress_at = Instant::now();
         b.gave_up = false;
+        b.refused = false;
         b.trying_again = false;
         b.phase = Phase::Running;
         shared.changed.notify_all();
@@ -1179,6 +1206,7 @@ fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool) -> bool {
     b.last_error = Some(error);
     b.trying_again = true;
     b.gave_up |= gives_up(tries, b.progress_at.elapsed(), b.done() > 0, answered);
+    b.refused = b.gave_up && answered;
     b.gave_up
 }
 
