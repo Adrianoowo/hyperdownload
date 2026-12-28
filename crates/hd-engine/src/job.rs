@@ -427,6 +427,12 @@ fn remove_part(target: &Path) {
     let _ = std::fs::remove_file(state_of(target));
 }
 
+/// Whether the unfinished file is there with every byte that `saved` says was written.
+fn part_holds(part: &Path, saved: &Saved) -> bool {
+    let written = saved.pieces.iter().filter(|p| p.done > 0).map(Piece::next).max().unwrap_or(0);
+    std::fs::metadata(part).is_ok_and(|m| m.is_file() && m.len() >= written)
+}
+
 fn write_state(target: &Path, saved: &Saved) {
     if let Ok(bytes) = serde_json::to_vec(saved) {
         let mut tmp = state_of(target).into_os_string();
@@ -728,16 +734,23 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     };
 
     // ---- the name, the file, the pieces
-    let same = saved.as_ref().is_some_and(|s| probe.ranges && s.total == probe.total && (s.validator.is_none() || s.validator == probe.validator));
+    let same_file = saved.as_ref().is_some_and(|s| probe.ranges && s.total == probe.total && (s.validator.is_none() || s.validator == probe.validator));
+    // (the unfinished file can be gone, or cut short, while its state still says what was written in it: the holes were then
+    // filled with zeros and the download ended as complete)
+    let same = same_file && saved.as_ref().is_some_and(|s| part_holds(&part_of(&req.dir.join(&s.name)), s));
     let name = match (&saved, &req.name) {
-        (Some(s), _) if same && !s.name.is_empty() => s.name.clone(),
+        (Some(s), _) if same_file && !s.name.is_empty() => s.name.clone(),
         (_, Some(n)) => names::safe(n),
         _ => names::safe(probe.name.as_deref().unwrap_or("download")),
     };
     // A link the user put in the place of an expired one, for another file or for a page that asks to sign in: what was fetched stays,
     // for a better link. (A file that changed behind its own link starts again.)
-    if !same && saved.as_ref().is_some_and(|s| s.replaced) {
+    if !same_file && saved.as_ref().is_some_and(|s| s.replaced) {
         return Phase::Failed("the new link gives another file than the one started; what was downloaded is kept".into());
+    }
+    // (it starts again, under its own name: what is left of it is no use)
+    if same_file && !same {
+        remove_part(&req.dir.join(&name));
     }
     let target = if same { req.dir.join(&name) } else { names::free_path(&req.dir, &name, |p| p.exists() || part_of(p).exists()) };
     if let Some(total) = probe.total {
