@@ -207,6 +207,34 @@ fn done_path(d: &Download) -> PathBuf {
     }
 }
 
+/// A server that gives each request (its head, and how many came before it) the whole answer it is told to.
+fn scripted(answer: impl Fn(&str, usize) -> Vec<u8> + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    let (asked, seen) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::new())));
+    let (answer, out) = (Arc::new(answer), seen.clone());
+    thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let (answer, asked, out) = (answer.clone(), asked.clone(), out.clone());
+            thread::spawn(move || {
+                let mut c = c;
+                let head: String = BufReader::new(c.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).map(|l| l + "\n").collect();
+                if head.is_empty() { return; }
+                let n = { let mut a = asked.lock().unwrap(); a.push(head.clone()); a.len() - 1 };
+                out.lock().unwrap().push(head.clone());
+                let _ = c.write_all(&answer(&head, n));
+            });
+        }
+    });
+    (at, seen)
+}
+
+fn plain(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut a = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    a.extend_from_slice(body);
+    a
+}
+
 const MB: usize = 1 << 20;
 
 #[test]
@@ -272,6 +300,17 @@ fn a_server_without_ranges_sends_the_file_in_one_stream() {
     assert_eq!(std::fs::read(&p).unwrap(), *s.body);
     assert_eq!(s.answers.load(Ordering::SeqCst), 1, "the first answer was the download");
     assert!(!d.status().resumable);
+}
+
+#[test]
+fn an_empty_file_arrives_as_an_empty_file() {
+    let (at, _) = scripted(|head, _| match head.to_ascii_lowercase().contains("range:") {
+        true => plain("416 Range Not Satisfiable", "Content-Range: bytes */0\r\n", b""),
+        false => plain("200 OK", "", b""),
+    });
+    let p = done_path(&Download::start(Request { url: format!("{at}/none.txt"), dir: folder("empty"), ..Default::default() }));
+    assert_eq!((p.file_name().unwrap().to_str(), std::fs::metadata(&p).unwrap().len()), (Some("none.txt"), 0));
+    assert!(!part_of(&p).exists());
 }
 
 #[test]
