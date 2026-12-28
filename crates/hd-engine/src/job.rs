@@ -481,6 +481,25 @@ fn write_at(f: &File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Has NTFS keep the parts not written yet as holes, as librqbit does for a torrent's files. A file system without sparse files
+/// refuses, and the file is written as before.
+#[cfg(windows)]
+fn mark_sparse(f: &File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00c4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(device: *mut c_void, code: u32, input: *const c_void, input_len: u32, output: *mut c_void, output_len: u32, returned: *mut u32, overlapped: *mut c_void) -> i32;
+    }
+    let mut returned = 0u32;
+    // SAFETY: the handle is open for as long as `f` is borrowed, the call takes no buffers, and `returned` outlives it
+    unsafe { DeviceIoControl(f.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
+}
+
+#[cfg(not(windows))]
+fn mark_sparse(_: &File) {}
+
 #[cfg(unix)]
 fn write_at(f: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
@@ -565,6 +584,31 @@ fn free_space(dir: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_space(_dir: &Path) -> Option<u64> {
     None
+}
+
+/// The bytes a file takes on the disk: of a sparse one, only what was written.
+#[cfg(windows)]
+fn on_disk(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCompressedFileSizeW(name: *const u16, high: *mut u32) -> u32;
+        fn SetLastError(code: u32);
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut high = 0u32;
+    // SAFETY: the name ends with a zero, and both live through the call. The low half may be 0xFFFFFFFF and right: the error tells.
+    let low = unsafe {
+        SetLastError(0);
+        GetCompressedFileSizeW(wide.as_ptr(), &mut high)
+    };
+    if low == u32::MAX && std::io::Error::last_os_error().raw_os_error() != Some(0) { 0 } else { u64::from(high) << 32 | u64::from(low) }
+}
+
+#[cfg(unix)]
+fn on_disk(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map_or(0, |m| m.blocks() * 512)
 }
 
 fn fmt_bytes(n: u64) -> String {
@@ -771,7 +815,8 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     }
     let target = if same { req.dir.join(&name) } else { names::free_path(&req.dir, &name, |p| p.exists() || part_of(p).exists()) };
     if let Some(total) = probe.total {
-        let existing = if same { std::fs::metadata(part_of(&target)).map(|m| m.len()).unwrap_or(0) } else { 0 };
+        // (what it takes on the disk, not its length: that is the whole size from the start)
+        let existing = if same { on_disk(&part_of(&target)) } else { 0 };
         if let Err(msg) = check_free_space(&req.dir, total, existing, free_space(&req.dir)) {
             return Phase::Failed(msg);
         }
@@ -781,7 +826,11 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         Err(e) => return Phase::Failed(format!("{}: {e}", part_of(&target).display())),
     };
     if let Some(total) = probe.total.filter(|_| probe.ranges) {
-        // (the whole size at once: the pieces are written where they belong)
+        // (the whole size at once: the pieces are written where they belong. Sparse first: NTFS fills an ordinary file with zeros up to
+        // the first byte written, and the first pieces taken are the last ones of the file)
+        if !same {
+            mark_sparse(&file);
+        }
         let _ = file.set_len(total);
     }
     let pieces = match (&saved, probe.total) {
@@ -1722,5 +1771,38 @@ mod gdrive_tests {
         for (path, cookie) in h2.iter() {
             assert_eq!(cookie, &None, "host 2 request {path} unexpectedly carried cookie {cookie:?}");
         }
+    }
+
+    /// The unfinished file has its whole length from the start: counted as there, a resume on a full disk was let through.
+    #[test]
+    fn a_file_counts_by_what_it_takes_on_the_disk() {
+        let p = std::env::temp_dir().join(format!("hd-on-disk-{}", std::process::id()));
+        let f = File::create(&p).unwrap();
+        mark_sparse(&f);
+        f.set_len(1 << 30).unwrap();
+        write_at(&f, &[1; 100_000], 0).unwrap();
+        f.sync_all().unwrap();
+        assert!((100_000..10 << 20).contains(&on_disk(&p)), "{}", on_disk(&p));
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(on_disk(&p), 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sparse_tests {
+    /// The end of a big sparse file is written without the zeros before it: the file takes next to nothing on the disk.
+    #[test]
+    fn a_new_part_file_is_sparse() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        let p = std::env::temp_dir().join(format!("hd-sparse-{}", std::process::id()));
+        let f = std::fs::File::create(&p).unwrap();
+        super::mark_sparse(&f);
+        f.set_len(1 << 30).unwrap();
+        super::write_at(&f, b"end", (1 << 30) - 3).unwrap();
+        assert!(f.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0);
+        drop(f);
+        let _ = std::fs::remove_file(&p);
     }
 }
