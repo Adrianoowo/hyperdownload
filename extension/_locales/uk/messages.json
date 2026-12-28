@@ -108,5 +108,11 @@
   "reasonSmallFile": {
     "message": "малий файл",
     "description": "Причина, з якої завантаження залишилося в браузері: його розмір менший за встановлений мінімум."
+  },
+  "takeOverMagnets": {
+    "message": "Перехоплювати magnet-посилання"
+  },
+  "logTakenMagnet": {
+    "message": "передано до hyperdownload (magnet-посилання)"
   }
 }
