@@ -2,7 +2,7 @@
 //! fetches a piece and writes it in its place. A worker that has finished its piece takes half of the biggest piece left.
 
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, mpsc};
@@ -460,7 +460,8 @@ fn write_state(target: &Path, saved: &Saved) {
     if let Ok(bytes) = serde_json::to_vec(saved) {
         let mut tmp = state_of(target).into_os_string();
         tmp.push(".tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
+        // (on the disk before it takes the old one's place: after a power cut the new name could stand for an empty file)
+        if File::create(&tmp).and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all())).is_ok() {
             let _ = std::fs::rename(&tmp, state_of(target));
         }
     }
@@ -898,17 +899,17 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     // the books: the speed, the state on the disk now and then
     let mut meter = Meter::new();
     let mut saved_at = Instant::now();
+    let mut keeper = Keeper::new();
     let mut stopped_at: Option<Instant> = None;
     loop {
-        let (finished, done, saved, speed, workers, left, capped) = {
+        let (finished, saved, speed, workers, left, capped) = {
             let b = shared.book.lock().unwrap();
             let (mut b, _) = shared.changed.wait_timeout(b, Duration::from_millis(250)).unwrap();
             let done = b.done();
             b.speed = meter.add(done);
             let left = b.total.map_or(0, |t| t.saturating_sub(done));
-            (b.workers == 0 || b.pieces.iter().all(Piece::finished), done, b.saved(), b.speed, b.workers, left, b.capped)
+            (b.workers == 0 || b.pieces.iter().all(Piece::finished), b.saved(), b.speed, b.workers, left, b.capped)
         };
-        let _ = done;
         if let Some(g) = grower.as_mut()
             && !finished
             && !stopped()
@@ -919,9 +920,9 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
             shared.book.lock().unwrap().workers += 1;
             handles.push(thread::spawn(move || work(&sh, run, &file, &agent, None)));
         }
-        if saved_at.elapsed() >= Duration::from_secs(2) {
+        if saved_at.elapsed() >= Duration::from_secs(2) && keeper.idle() {
             if let Some(s) = saved {
-                write_state(&target, &s);
+                keeper.keep(&file, &target, s);
             }
             saved_at = Instant::now();
         }
@@ -938,6 +939,7 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     for h in handles {
         let _ = h.join();
     }
+    keeper.close();
     let (finished, error, saved) = {
         let b = shared.book.lock().unwrap();
         (b.pieces.iter().all(Piece::finished), b.last_error.clone(), b.saved())
@@ -945,8 +947,10 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     if finished {
         return finish(shared, file, &target);
     }
-    if let Some(s) = &saved {
-        write_state(&target, s);
+    // (a cancel removes both files: nothing to keep)
+    if let Some(s) = saved.filter(|_| !shared.cancel.load(Ordering::SeqCst)) {
+        let _ = file.sync_data();
+        write_state(&target, &s);
     }
     drop(file);
     if stopped() {
@@ -1201,7 +1205,48 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
     }
 }
 
-/// Bytes a second over the last few seconds.
+/// Writes the state beside the file while the download runs, after the bytes it speaks of are on the disk: after a power cut the state
+/// said more than the file held, and a resume left zeros in it. On a thread of its own, since a flush can take a while.
+struct Keeper {
+    /// Held while the state is written; false once the leader is done with it.
+    open: Arc<Mutex<bool>>,
+    busy: Option<thread::JoinHandle<()>>,
+}
+
+impl Keeper {
+    fn new() -> Keeper {
+        Keeper { open: Arc::new(Mutex::new(true)), busy: None }
+    }
+
+    /// Whether the last state has been written, so that another may be.
+    fn idle(&self) -> bool {
+        self.busy.as_ref().is_none_or(|h| h.is_finished())
+    }
+
+    fn keep(&mut self, file: &Arc<File>, target: &Path, saved: Saved) {
+        let (open, file, target) = (self.open.clone(), file.clone(), target.to_path_buf());
+        self.busy = Some(thread::spawn(move || {
+            if file.sync_data().is_err() {
+                return;
+            }
+            // (the file is let go before the lock: the leader may rename it right after)
+            drop(file);
+            let open = open.lock().unwrap();
+            if *open {
+                write_state(&target, &saved);
+            }
+        }));
+    }
+
+    /// Nothing is written after this, and the file is let go.
+    fn close(self) {
+        *self.open.lock().unwrap() = false;
+        if let Some(h) = self.busy {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Connections a download starts with when the caller asked for no count, and the most it grows to.
 const START_CONNECTIONS: usize = 4;
 const MOST_CONNECTIONS: usize = 16;
@@ -1252,6 +1297,7 @@ impl Grower {
     }
 }
 
+/// Bytes a second over the last few seconds.
 struct Meter {
     samples: std::collections::VecDeque<(Instant, u64)>,
 }
@@ -1317,7 +1363,7 @@ mod grow_tests {
 #[cfg(test)]
 mod gdrive_tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
     #[test]
