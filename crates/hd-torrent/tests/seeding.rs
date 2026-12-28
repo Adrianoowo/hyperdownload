@@ -133,5 +133,68 @@ async fn a_ratio_limit_ends_seeding_once_enough_has_been_uploaded() {
     assert!(stopped, "the ratio limit was never reached: uploaded {peak} of {}", v.total_bytes);
     assert!(!seeding.is_seeding(&v));
     assert!(peak > 0, "it stopped without anything having gone out");
+    assert!(seeding.uploaded(&v.info_hash, v.uploaded) >= peak, "uploaded total is kept after pausing");
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ratio_and_seeding_time_persist_across_restarts() {
+    let _g = engine_lock().await;
+    let total = 2 * MIB;
+    let sw = Swarm::start(&[total]).await;
+    let data = tempfile::tempdir().unwrap();
+    let engine = disk_engine(data.path()).await;
+    let id = finished_torrent(&sw, &engine).await;
+    let hash = engine.view(id, false).unwrap().info_hash;
+
+    // Run 1: seed for ~1.8s out of a 3.0s limit, flush to disk, and drop Seeding (simulating a restart).
+    {
+        let seeding = Seeding::new(engine.clone(), data.path());
+        seeding.set_defaults(Overrides { ratio: Some(1.5), time_minutes: Some(0.05) });
+        seeding.tick().await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        seeding.tick().await;
+        seeding.flush();
+        assert!(seeding.is_seeding(&engine.view(id, false).unwrap()), "not yet at 3.0s");
+    }
+
+    // Run 2: reload from seeding.json — another 1.6s should cross 3.0s cumulatively (without needing a full 3.0s).
+    {
+        let seeding = Seeding::new(engine.clone(), data.path());
+        seeding.tick().await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        seeding.tick().await;
+        let v = engine.view(id, false).unwrap();
+        assert_eq!(v.state, "paused", "cumulative seeding time across restarts should pause it");
+        assert!(!seeding.is_seeding(&v));
+    }
+
+    // Pre-populate uploaded bytes just below ratio 1.0 (as if uploaded in a prior run), then verify ratio survives restart.
+    let saved_json = serde_json::json!({
+        "defaults": { "ratio": 1.0, "time_minutes": null },
+        "per": {},
+        "stopped": [],
+        "uploaded": { hash.clone(): total },
+        "seeded_secs": {}
+    });
+    std::fs::write(data.path().join("seeding.json"), serde_json::to_vec_pretty(&saved_json).unwrap()).unwrap();
+    engine.start_torrent(id).await.unwrap();
+    assert!(wait_for(20, || engine.view(id, false).is_some_and(|v| v.state == "live")).await);
+
+    let seeding = Seeding::new(engine.clone(), data.path());
+    assert_eq!(seeding.uploaded(&hash, 0), total);
+    seeding.tick().await;
+    let v = engine.view(id, false).unwrap();
+    assert_eq!(v.state, "paused", "persisted uploaded bytes should trigger ratio limit after restart");
+    assert!(!seeding.is_seeding(&v));
+
+    // Explicit resume gives a fresh turn and clears persisted counters.
+    seeding.resume(&hash);
+    assert_eq!(seeding.uploaded(&hash, 0), 0);
+    engine.start_torrent(id).await.unwrap();
+    assert!(wait_for(20, || engine.view(id, false).is_some_and(|v| v.state == "live")).await);
+    seeding.tick().await;
+    assert!(seeding.is_seeding(&engine.view(id, false).unwrap()));
+
     engine.shutdown().await;
 }
