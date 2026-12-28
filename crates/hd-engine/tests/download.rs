@@ -574,6 +574,29 @@ fn a_refusal_fails_at_once_and_a_taken_name_gets_a_number() {
     assert_eq!(std::fs::read(dir.join("same.bin")).unwrap(), b"old");
 }
 
+/// Two that started at the same moment took the same free name: one file for both, and one of them wrong.
+#[test]
+fn downloads_that_start_together_never_share_a_file() {
+    let (at, _) = scripted(|head, _| {
+        let n: usize = head[5..].split(' ').next().unwrap().parse().unwrap();
+        plain("200 OK", "Content-Disposition: attachment; filename=\"same.bin\"\r\n", &vec![n as u8; 40_000 + n])
+    });
+    let dir = folder("together");
+    let all: Vec<_> = (0..200).map(|n| (n, Download::paused(Request { url: format!("{at}/{n}"), dir: dir.clone(), ..Default::default() }))).collect();
+    for group in all.chunks(20) {
+        group.iter().for_each(|(_, d)| d.resume());
+        group.iter().for_each(|(_, d)| { d.wait(); });
+    }
+    let mut paths: Vec<_> = all.iter().map(|(n, d)| {
+        let p = done_path(d);
+        assert!(std::fs::read(&p).unwrap() == vec![*n as u8; 40_000 + n], "{}", p.display());
+        p
+    }).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!((paths.len(), std::fs::read_dir(&dir).unwrap().count()), (200, 200));
+}
+
 #[test]
 fn a_program_started_again_lists_an_unfinished_download_paused_and_it_goes_on_when_asked() {
     let s = serve(6 * MB, Rules { ranges: true, rate: 4 * MB as u64, ..Default::default() });

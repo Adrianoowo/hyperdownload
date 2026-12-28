@@ -802,6 +802,24 @@ fn probe_or_stop(shared: &Shared, agent: &ureq::Agent, req: Request) -> Option<R
     }
 }
 
+/// A name in `dir` that is free, and its unfinished file, made for this download alone. (Two that started at once saw the same name
+/// free, wrote into one file, and both said they were complete.)
+fn claim(dir: &Path, name: &str) -> Result<(PathBuf, File), (PathBuf, std::io::Error)> {
+    loop {
+        let target = names::free_path(dir, name, |p| p.exists() || part_of(p).exists());
+        match OpenOptions::new().create_new(true).write(true).open(part_of(&target)) {
+            // (the other one got its whole file between the look and the claim)
+            Ok(file) if target.exists() => {
+                drop(file);
+                let _ = std::fs::remove_file(part_of(&target));
+            }
+            Ok(file) => return Ok((target, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err((target, e)),
+        }
+    }
+}
+
 /// Paused, or cancelled, before the file was opened: a cancel still removes what an earlier run left of it.
 fn stop_early(shared: &Shared) -> Phase {
     let target = shared.book.lock().unwrap().target.clone();
@@ -845,17 +863,23 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     if same_file && !same {
         remove_part(&req.dir.join(&name));
     }
-    let target = if same { req.dir.join(&name) } else { names::free_path(&req.dir, &name, |p| p.exists() || part_of(p).exists()) };
     if let Some(total) = probe.total {
         // (what it takes on the disk, not its length: that is the whole size from the start)
-        let existing = if same { on_disk(&part_of(&target)) } else { 0 };
+        let existing = if same { on_disk(&part_of(&req.dir.join(&name))) } else { 0 };
         if let Err(msg) = check_free_space(&req.dir, total, existing, free_space(&req.dir)) {
             return Phase::Failed(msg);
         }
     }
-    let file = match OpenOptions::new().create(true).write(true).truncate(!same).open(part_of(&target)) {
-        Ok(f) => Arc::new(f),
-        Err(e) => return Phase::Failed(format!("{}: {e}", part_of(&target).display())),
+    let place = match same {
+        true => {
+            let target = req.dir.join(&name);
+            OpenOptions::new().create(true).write(true).truncate(false).open(part_of(&target)).map_err(|e| (target.clone(), e)).map(|f| (target, f))
+        }
+        false => claim(&req.dir, &name),
+    };
+    let (target, file) = match place {
+        Ok((target, file)) => (target, Arc::new(file)),
+        Err((target, e)) => return Phase::Failed(format!("{}: {e}", part_of(&target).display())),
     };
     if let Some(total) = probe.total.filter(|_| probe.ranges) {
         // (the whole size at once: the pieces are written where they belong. Sparse first: NTFS fills an ordinary file with zeros up to
