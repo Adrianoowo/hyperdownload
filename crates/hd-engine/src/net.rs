@@ -48,6 +48,8 @@ pub(crate) type Body = Box<dyn Read + Send>;
 pub(crate) enum Fail {
     /// The server said no (4xx): asking again will not help.
     Refused(u16),
+    /// The server answered, with something that is of no use: asking again rarely helps.
+    Useless(String),
     /// Anything that may pass (a 5xx, a lost connection, a timeout).
     Again(String),
     /// The file came compressed in a way we cannot undo (its name): saving it would leave a broken file.
@@ -58,7 +60,7 @@ impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fail::Refused(code) => write!(f, "the server refused the download (HTTP {code})"),
-            Fail::Again(e) => f.write_str(e),
+            Fail::Useless(e) | Fail::Again(e) => f.write_str(e),
             Fail::Packed(how) => write!(f, "the server sent the file compressed in a way hyperdownload cannot open ({how})"),
         }
     }
@@ -85,7 +87,10 @@ fn get(agent: &ureq::Agent, url: &str, req: &Request, range: Option<(u64, Option
     if let Some(v) = &req.user_agent {
         r = r.header("User-Agent", v);
     }
-    r.call().map_err(|e| Fail::Again(e.to_string()))
+    r.call().map_err(|e| match e {
+        ureq::Error::TooManyRedirects => Fail::Useless("too many redirects".into()),
+        e => Fail::Again(e.to_string()),
+    })
 }
 
 /// A header's value. Bytes beyond ASCII are read as UTF-8 when they are that, else as Latin-1: servers do send a name like
