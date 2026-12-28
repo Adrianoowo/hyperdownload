@@ -511,7 +511,7 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
                 }
                 continue;
             }
-            Err(f @ Fail::Refused(_)) => return Err(Phase::Failed(f.to_string())),
+            Err(f @ (Fail::Refused(_) | Fail::Packed(_))) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
                 let tries = {
                     let mut b = shared.book.lock().unwrap();
@@ -824,7 +824,7 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
 
 /// A worker: takes a piece (a free one, else half of the biggest), fetches it, until nothing is left or it is told to stop.
 /// Its run is over once the leader left it ([`Shared::leave_run`]): it then ends without touching anything.
-fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, ureq::BodyReader<'static>)>) {
+fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, net::Body)>) {
     let stopped = || shared.stopped() || shared.run.load(Ordering::SeqCst) != run;
     let mut buf = vec![0u8; BUF];
     let (mut claimed_ix, mut initial) = match initial_claim {
