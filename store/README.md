@@ -19,6 +19,7 @@ extension). That id has to be added to `EXTENSION_IDS` in `crates/hyperdownload/
 - **Small promo tile:** `store/promo-440x280.png`
 - **Homepage:** https://github.com/gelenmedya/hyperdownload
 - **Support:** https://github.com/gelenmedya/hyperdownload/issues
+- **Privacy policy:** https://github.com/gelenmedya/hyperdownload/blob/main/PRIVACY.md
 
 **Description:**
 
