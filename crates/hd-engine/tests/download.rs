@@ -423,6 +423,82 @@ fn a_refusal_in_the_middle_is_shown_soon_and_keeps_what_came() {
     }
 }
 
+/// A link that leads to an address which works for some answers only, as sites do that sign their addresses.
+#[test]
+fn an_address_that_expired_is_asked_of_the_link_again() {
+    let file = Arc::new(body(8 * MB));
+    // (`uses`: how many answers an address gives before it expires)
+    let site = |uses: usize| {
+        let (whole, given, used) = (file.clone(), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let now = given.clone();
+        let (at, seen) = scripted(move |head, _| {
+            if head.starts_with("GET /link") {
+                used.store(0, Ordering::SeqCst);
+                let n = given.fetch_add(1, Ordering::SeqCst) + 1;
+                return plain("302 Found", &format!("Location: /f.bin?key={n}\r\n"), b"");
+            }
+            let good = head.contains(&format!("?key={} ", given.load(Ordering::SeqCst))) && used.fetch_add(1, Ordering::SeqCst) < uses;
+            if good { ranged(head, &whole, "\"v1\"", MB) } else { plain("403 Forbidden", "", b"") }
+        });
+        (at, now, seen)
+    };
+    // while it runs: each address is good for 1 MB or so, three answers of it
+    let (at, given, _) = site(3);
+    let d = Download::start(Request { url: format!("{at}/link"), dir: folder("expires-running"), connections: 1, ..Default::default() });
+    assert!(std::fs::read(done_path(&d)).unwrap() == *file);
+    assert!(given.load(Ordering::SeqCst) > 1);
+    // while it is paused
+    let (at, given, _) = site(1000);
+    let d = Download::paused(Request { url: format!("{at}/link"), dir: folder("expires-paused"), connections: 1, ..Default::default() });
+    d.set_limit(2 * MB as u32);
+    d.resume();
+    while d.status().done < MB as u64 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    d.pause();
+    let kept = d.wait().done;
+    given.fetch_add(1, Ordering::SeqCst);
+    d.set_limit(0);
+    d.resume();
+    assert!(std::fs::read(done_path(&d)).unwrap() == *file);
+    assert!(kept >= MB as u64);
+    // an address that never works is not asked for without end
+    let (at, _, seen) = site(0);
+    let d = Download::start(Request { url: format!("{at}/link"), dir: folder("expires-always"), connections: 1, ..Default::default() });
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("403")), "{:?}", d.phase());
+    assert!(seen.lock().unwrap().len() < 10);
+}
+
+/// Started again, the address a link led to has expired: the link is asked. A page in the place of the file is not taken for it.
+#[test]
+fn an_expired_address_goes_back_to_the_link_and_only_for_the_same_file() {
+    let v1 = || Rules { ranges: true, etag: Mutex::new(Some("\"v1\"".into())), rate: 4 * MB as u64, ..Default::default() };
+    let (link, page) = (serve(6 * MB, v1()), serve(5000, Rules::default()));
+    let expired = serve(1, Rules { status: Some(403), ..Default::default() });
+    let dir = folder("expired");
+    let target = dir.join("x.bin");
+    let d = Download::start(Request { url: url(&link, "x.bin"), dir: dir.clone(), connections: 2, ..Default::default() });
+    while d.status().done < 2 * MB as u64 {
+        thread::sleep(Duration::from_millis(20));
+    }
+    d.pause();
+    let kept = d.wait().done;
+    let saved = std::fs::read_to_string(state_of(&target)).unwrap().replace(&url(&link, "x.bin"), &url(&expired, "x.bin"));
+    let after_restart = |to: &Server| {
+        std::fs::write(state_of(&target), &saved).unwrap();
+        let d = Download::paused_from(&state_of(&target), Request { fallback_url: Some(url(to, "x.bin")), ..Default::default() }).unwrap();
+        d.resume();
+        d
+    };
+    let d = after_restart(&page);
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("another file")), "{:?}", d.status());
+    assert_eq!(d.status().done, kept);
+    assert!(part_of(&target).exists() && !target.exists());
+    let d = after_restart(&link);
+    assert_eq!(done_path(&d), target);
+    assert_eq!(std::fs::read(&target).unwrap(), *link.body);
+}
+
 #[test]
 fn a_pause_keeps_what_came_and_a_restart_goes_on_from_it() {
     // 8 MB at 4 MB/s a connection: long enough to pause in the middle
