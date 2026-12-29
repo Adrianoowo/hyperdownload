@@ -41,6 +41,8 @@ pub struct Status {
     /// The file's pieces in order, each with what is written of it and whether a connection is on it now: what a progress bar draws
     /// the connections' work from. One piece from 0 for a download without ranges.
     pub segments: Vec<Segment>,
+    /// The connection was lost and is being tried again: the last error.
+    pub trying_again: Option<String>,
 }
 
 /// One piece of a download: its bytes `start..end`, how many of them are written from `start`, and whether a connection works on it.
@@ -91,9 +93,13 @@ struct Book {
     workers: usize,
     /// True once the server rejected extra concurrent connections (403/429), so no more workers are added.
     capped: bool,
-    /// The last error a worker met, and how many tries in a row brought nothing.
+    /// The last error a worker met.
     last_error: Option<String>,
-    fruitless: u32,
+    /// When bytes last came on any connection (or the run began), and whether a worker found that asking again will not help.
+    progress_at: Instant,
+    gave_up: bool,
+    /// The last try brought nothing, and no connection got anything since.
+    trying_again: bool,
     /// Resume was asked for while a pause was still stopping the connections: the download goes on once they have stopped.
     resume_wanted: bool,
     speed: u64,
@@ -153,8 +159,21 @@ pub struct Download {
     shared: Arc<Shared>,
 }
 
-/// After this many tries in a row that brought nothing the download fails.
+/// After this many tries in a row that brought nothing the first look gives up, and a connection may (see [`gives_up`]).
 const MAX_FRUITLESS: u32 = 6;
+/// A download is given up only when no connection got anything for this long. The tries were counted for all connections together:
+/// four of them losing the same server used up four of the six at once, and a server away for 3 s ended the download.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(20);
+/// ... and for this long when part of the file is here already: the address is good, so it is the network that is away (a router that
+/// starts again, a laptop between two networks).
+const RECONNECT_FOR: Duration = Duration::from_secs(10 * 60);
+/// ... and after this many tries in this time when the server answers and refuses. (Not at the first one: some refuse a connection
+/// that comes too soon after another, and one of several servers behind an address may be the odd one out.)
+const REFUSED_TRIES: u32 = 4;
+const REFUSED_FOR: Duration = Duration::from_secs(5);
+/// An answer that ended with less than this counts as a try that brought nothing: it is waited before the next. Without that a server
+/// that closes right after its answer's head was asked again thousands of times a second.
+const LITTLE: u64 = 64 * 1024;
 const BUF: usize = 256 * 1024;
 /// How long a pause or a cancel waits for the connections to end by themselves.
 const LEAVE_AFTER: Duration = Duration::from_millis(500);
@@ -250,7 +269,6 @@ impl Download {
         b.cookie_url = new_url.clone();
         b.replaced = true;
         b.last_error = None;
-        b.fruitless = 0;
         let target_opt = b.target.clone();
         drop(b);
         if let Some(target) = target_opt {
@@ -306,6 +324,7 @@ impl Download {
             connections: b.workers,
             resumable: b.ranges && b.total.is_some(),
             segments: segments_of(&b),
+            trying_again: b.last_error.clone().filter(|_| b.trying_again && matches!(b.phase, Phase::Starting | Phase::Running)),
         }
     }
 
@@ -341,7 +360,6 @@ impl Download {
                 return;
             }
             b.phase = Phase::Starting;
-            b.fruitless = 0;
             b.last_error = None;
             self.shared.pause.store(false, Ordering::SeqCst);
             b.saved()
@@ -417,7 +435,9 @@ impl Book {
             workers: 0,
             capped: false,
             last_error: None,
-            fruitless: 0,
+            progress_at: Instant::now(),
+            gave_up: false,
+            trying_again: false,
             resume_wanted: false,
             speed: 0,
         }
@@ -738,6 +758,7 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
         fb
     };
     let mut retried_403 = false;
+    let mut tries = 0;
     loop {
         let url = shared.book.lock().unwrap().url.clone();
         let eff = effective_req(shared);
@@ -762,20 +783,14 @@ fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl 
             }
             Err(f @ (Fail::Refused(_) | Fail::Useless(_) | Fail::Packed(_))) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
-                let tries = {
-                    let mut b = shared.book.lock().unwrap();
-                    b.fruitless += 1;
-                    b.last_error = Some(e.clone());
-                    b.fruitless
-                };
+                tries += 1;
                 // An address that fails before it answers at all, twice in a row (a redirect without a Location header, a link tied to
                 // the browser's session): the address the browser's own download had reached is tried instead, once. Only a refusal
                 // did that, so such a link was asked six times and failed without the other address ever being tried (issue 21).
                 if tries_fallback(tries, fallback.is_some()) {
                     let to = fallback.take().unwrap_or_default();
-                    let mut b = shared.book.lock().unwrap();
-                    b.url = to;
-                    b.fruitless = 0;
+                    shared.book.lock().unwrap().url = to;
+                    tries = 0;
                     continue;
                 }
                 if tries >= MAX_FRUITLESS {
@@ -916,7 +931,9 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         b.busy = vec![false; pieces.len()];
         b.pieces = pieces;
         b.streamed = 0;
-        b.fruitless = 0;
+        b.progress_at = Instant::now();
+        b.gave_up = false;
+        b.trying_again = false;
         b.phase = Phase::Running;
         shared.changed.notify_all();
     }
@@ -1147,6 +1164,23 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
     }
 }
 
+/// Whether a connection's failure ends the download: it tried often enough, and no other connection got anything for long either.
+/// A server that `answered` is not away: one that keeps refusing said "Reconnecting" for ten minutes before its error was shown.
+fn gives_up(tries: u32, since_progress: Duration, has_part: bool, answered: bool) -> bool {
+    match answered {
+        true => tries >= REFUSED_TRIES && since_progress >= REFUSED_FOR,
+        false => tries >= MAX_FRUITLESS && since_progress >= if has_part { RECONNECT_FOR } else { GIVE_UP_AFTER },
+    }
+}
+
+/// Writes down a try that brought nothing; true when the download is given up with it.
+fn failed_try(b: &mut Book, error: String, tries: u32, answered: bool) -> bool {
+    b.last_error = Some(error);
+    b.trying_again = true;
+    b.gave_up |= gives_up(tries, b.progress_at.elapsed(), b.done() > 0, answered);
+    b.gave_up
+}
+
 /// A worker: takes a piece (a free one, else half of the biggest), fetches it, until nothing is left or it is told to stop.
 /// Its run is over once the leader left it ([`Shared::leave_run`]): it then ends without touching anything.
 fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, net::Body)>) {
@@ -1158,6 +1192,8 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
     };
     let mut initial_at: u64 = 0;
     let mut counted = true;
+    // this connection's tries in a row that brought (next to) nothing
+    let mut tries = 0;
     'pieces: loop {
         if stopped() {
             if let Some(ix) = claimed_ix.take() {
@@ -1170,7 +1206,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
         // ---- a piece
         let (ix, url, validator, from, to) = {
             let Some(mut b) = shared.book_of(run) else { return };
-            if b.fruitless >= MAX_FRUITLESS {
+            if b.gave_up {
                 if let Some(ix) = claimed_ix.take() {
                     b.busy[ix] = false;
                     shared.changed.notify_all();
@@ -1222,16 +1258,16 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                     // instead of aborting active ones; if this is the last worker, back off and retry since
                     // probe() already confirmed the URL is valid.
                     let throttle = matches!(f, Fail::Refused(403)) || matches!(f, Fail::Again(ref e) if e.contains("429"));
-                    let (shed, tries) = {
+                    let (shed, over) = {
                         let Some(mut b) = shared.book_of(run) else { return };
                         if throttle && b.workers > 1 {
                             b.capped = true;
                             b.workers -= 1;
-                            (true, 0)
+                            (true, false)
                         } else {
-                            b.last_error = Some(f.to_string());
-                            b.fruitless = if matches!(f, Fail::Refused(_)) && !throttle { MAX_FRUITLESS } else { b.fruitless + 1 };
-                            (false, b.fruitless)
+                            tries += 1;
+                            b.gave_up |= matches!(f, Fail::Refused(_)) && !throttle;
+                            (false, failed_try(&mut b, f.to_string(), tries, matches!(f, Fail::Refused(_) | Fail::Useless(_))))
                         }
                     };
                     release();
@@ -1239,14 +1275,16 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                         counted = false;
                         break 'pieces;
                     }
-                    if tries >= MAX_FRUITLESS || rest(shared, tries) {
+                    if over || rest(shared, tries) {
                         break;
                     }
                     continue;
                 }
             }
         };
-        loop {
+        let mut got = 0u64;
+        // why the answer ended before its piece did
+        let early = loop {
             if stopped() {
                 release();
                 break 'pieces;
@@ -1257,7 +1295,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                 (b.pieces[ix].next(), b.pieces[ix].end)
             };
             if at >= end {
-                break;
+                break None;
             }
             let room = usize::try_from(end - at).unwrap_or(usize::MAX).min(buf.len());
             let global = shared.global.get_or_init(|| crate::Limit::new(0));
@@ -1273,7 +1311,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                     if use_initial {
                         initial = None;
                     }
-                    break;
+                    break Some("the server ended the answer early".to_string());
                 }
                 Ok(n) => {
                     if !global.charge(&shared.limit, n, stopped) { continue; }
@@ -1290,7 +1328,7 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                     if let Err(e) = written {
                         let Some(mut b) = shared.book_of(run) else { return };
                         b.last_error = Some(e.to_string());
-                        b.fruitless = MAX_FRUITLESS;
+                        b.gave_up = true;
                         b.busy[ix] = false;
                         shared.changed.notify_all();
                         break 'pieces;
@@ -1299,19 +1337,39 @@ fn work(shared: &Arc<Shared>, run: u64, file: &File, agent: &ureq::Agent, initia
                     let p = &mut b.pieces[ix];
                     // (the end may have moved while writing: count only up to it)
                     p.done += (n as u64).min(p.end.saturating_sub(p.next()));
-                    b.fruitless = 0;
+                    b.progress_at = Instant::now();
+                    b.trying_again = false;
+                    got += n as u64;
                 }
                 Err(e) => {
                     if use_initial {
                         initial = None;
                     }
-                    let Some(mut b) = shared.book_of(run) else { return };
-                    b.last_error = Some(e.to_string());
-                    break;
+                    break Some(e.to_string());
                 }
             }
-        }
+        };
+        let over = match early {
+            Some(e) if got < LITTLE => {
+                tries += 1;
+                let Some(mut b) = shared.book_of(run) else { return };
+                Some(failed_try(&mut b, e, tries, false))
+            }
+            Some(e) => {
+                tries = 0;
+                let Some(mut b) = shared.book_of(run) else { return };
+                b.last_error = Some(e);
+                None
+            }
+            None => {
+                tries = 0;
+                None
+            }
+        };
         release();
+        if over.is_some_and(|over| over || rest(shared, tries)) {
+            break;
+        }
     }
     if counted {
         let Some(mut b) = shared.book_of(run) else { return };

@@ -193,12 +193,15 @@ pub(crate) fn fetch(agent: &ureq::Agent, url: &str, req: &Request, from: u64, to
     if (400..500).contains(&status) && status != 416 {
         return Err(Fail::Refused(status));
     }
+    if status >= 500 {
+        return Err(Fail::Again(format!("HTTP {status}")));
+    }
     if status != 206 {
-        return Err(Fail::Again(format!("the server did not answer the range (HTTP {status})")));
+        return Err(Fail::Useless(format!("the server did not answer the range (HTTP {status}): the file may have changed")));
     }
     let starts = header(&resp, "content-range").and_then(|v| v.strip_prefix("bytes ")?.split('-').next()?.trim().parse::<u64>().ok());
     if starts != Some(from) {
-        return Err(Fail::Again("the server answered another range".into()));
+        return Err(Fail::Useless("the server answered another range".into()));
     }
     // (the first look found the file as it is: compressed bytes in the middle of it would break it)
     if let Some(how) = packed(&resp, name_of(&resp, url).as_deref()) {
