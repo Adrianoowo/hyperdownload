@@ -12,14 +12,13 @@ extension). That id has to be added to `EXTENSION_IDS` in `crates/hyperdownload/
 ## Store listing
 
 - **Package:** `dist/hyperdownload-extension-0.3.1.zip`
-- **Language:** English
+- **Language:** English, Ukrainian
 - **Category:** Tools
 - **Icon:** in the package (128 px)
 - **Screenshot:** `store/screenshot-1280x800.png`
 - **Small promo tile:** `store/promo-440x280.png`
 - **Homepage:** https://github.com/gelenmedya/hyperdownload
 - **Support:** https://github.com/gelenmedya/hyperdownload/issues
-- **Privacy policy:** https://github.com/gelenmedya/hyperdownload/blob/main/PRIVACY.md
 
 **Description:**
 
