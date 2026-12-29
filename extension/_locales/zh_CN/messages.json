@@ -85,5 +85,11 @@
   },
   "reasonSmallFile": {
     "message": "文件较小"
+  },
+  "takeOverMagnets": {
+    "message": "接管磁力链接"
+  },
+  "logTakenMagnet": {
+    "message": "已接管（磁力链接）"
   }
 }
