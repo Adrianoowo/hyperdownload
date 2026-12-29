@@ -451,6 +451,28 @@ fn a_replaced_link_must_give_the_same_file() {
     assert!(fresh.sent.load(Ordering::SeqCst) < 6 * MB as u64 - kept + MB as u64, "only the rest was fetched");
 }
 
+/// The session ended while the download was paused: the page that asks to sign in was saved as "s (2).bin", and called complete.
+#[test]
+fn a_page_in_the_place_of_a_file_that_was_started_is_not_saved_as_it() {
+    let (s, page) = (serve(6 * MB, steady()), serve(5000, Rules::default()));
+    let dir = folder("sign-in");
+    let kept = paused_part_way(&s, &dir, "s.bin", 2 * MB).status().done;
+    let target = dir.join("s.bin");
+    let state = std::fs::read_to_string(state_of(&target)).unwrap();
+    std::fs::write(state_of(&target), state.replace(&url(&s, "s.bin"), &url(&page, "s.bin"))).unwrap();
+    let d = Download::paused_from(&state_of(&target), Request::default()).unwrap();
+    d.resume();
+    assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("sign in")), "{:?}", d.phase());
+    assert_eq!(d.status().done, kept, "nothing is lost");
+    assert!(part_of(&target).exists() && !target.exists() && std::fs::read_dir(&dir).unwrap().count() == 2);
+    // signed in again: it goes on
+    std::fs::write(state_of(&target), state).unwrap();
+    let d = Download::paused_from(&state_of(&target), Request::default()).unwrap();
+    d.resume();
+    assert_eq!(done_path(&d), target);
+    assert!(std::fs::read(&target).unwrap() == *s.body);
+}
+
 #[test]
 fn a_resume_in_the_same_run_and_a_cancel_that_removes_the_unfinished_file() {
     let s = serve(6 * MB, Rules { ranges: true, rate: 4 * MB as u64, ..Default::default() });
